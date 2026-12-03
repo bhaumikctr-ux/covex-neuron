@@ -1,0 +1,60 @@
+I audited all in-tree NKI kernels in covex-neuron-main/vllm_neuron/_kernels/, the vendored kernels in covex-neuron-main/vllm_neuron/functional/vendored_kernels/, and their model integration points.
+
+Environment note: Neither Python/torch nor nki/nkilib is runnable in this Windows environment (python.exe failed to execute), so this verification is based on static code, math, NKI ISA contract, and integration inspection rather than hardware or simulator execution.
+
+Summary Matrix
+Kernel	Problem Solved	Does It Solve It?	Model Integration
+qwen3_bf16_rmsnorm (K1)	Replaces eager PyTorch RMSNorm fp32 HBM round-trips on Qwen3 BF16	Yes (sound NKI math & tiling)	Yes, opt-in (VLLM_NEURON_QWEN3_BF16_RMSNORM=0) in model.py
+qwen3_bf16_rmsnorm_residual (K3)	Fuses post-attention residual + attn_out add with RMSNorm	Yes (removes add->norm HBM read & fp32 traffic)	Yes, opt-in (VLLM_NEURON_QWEN3_BF16_RMSNORM_RESIDUAL=0) in model.py
+qwen3_bf16_tail (K2)	Fuses final RMSNorm + LM-head GEMM on BF16 decode	No (Broken) — illegal HBM nc_matmul operands & wrong axis orientation	Yes, opt-in (VLLM_NEURON_QWEN3_BF16_TAIL=0) in model.py
+qwen3_32b_bf16_mlp_tkg	In-tree BF16 decode MLP (silu(gate)*up @ down)	No (Broken stub) — pass LNC2 reduce, HBM nc_matmul, >128 SBUF dims, wrong ISA ops	Yes, opt-in (VLLM_NEURON_QWEN3_INTREE_MLP_BF16=0) in model.py
+qwen3_32b_mxfp8_mlp_tkg	Specialized MXFP8 decode MLP (I-sharding, prefetch, pack64 scales, optional RMSNorm)	Yes	Yes (ON by default) (VLLM_NEURON_QWEN3_INTREE_MLP=1) in model_mxfp8.py
+qwen3_32b_sp/* + qwen3_32b_mxfp8_rmsnorm_quant_tkg	Fuses SP LNC1 decode boundaries (a2a reduce, residual, norm, MX quant, packed SBUF gather, preloaded weights)	Yes (within pinned LNC1 bs=64 envelope; relies on attention_block_tkg.qkv monkey-patch)	Yes (ON by default) (VLLM_NEURON_QWEN3_SP_A2A=1) in model_mxfp8.py & model_mxfp8.py
+glm_5_3/rmsnorm_residual_prefill	Fused pre-norm residual add + RMSNorm for prefill with SbufManager	Yes (sound NKI implementation)	No — functional wrapper imports nkilib.experimental.subkernels.rmsnorm_residual_prefill instead
+examples/silu_and_mul	Standalone SwiGLU (silu(gate) * up) example/template	Yes	No (example kernel only)
+Vendored (gpt_oss_tail_chunked, rotational_topk)	GPT-OSS chunked decode sampling tail & on-device top-k	Yes	Yes (gpt_oss/model_mxfp4_perf.py & functional/topk.py)
+Detailed Kernel Verification
+1. qwen3_bf16_rmsnorm.py (K1)
+Problem: Qwen3RMSNorm.forward runs eager PyTorch (fp32 cast, pow(2), mean, rsqrt, multiply, cast back), causing repeated [T, H] fp32 HBM round-trips and multiple kernel launches.
+Verification: Sound. Loads gamma ([1, H]), broadcasts to [128, H] via nc_matmul(..., is_stationary_onezero=True), shards T across LNC cores via get_verified_program_sharding_info, squares and reduces across H tiles (_H_TILE_SIZE = 1536) into fp32, folds 1/H + eps into nl.rsqrt, and applies inv_rms * gamma in one nisa.scalar_tensor_tensor pass.
+Minor note: Unlike the convention in _kernels/__init__.py, it lacks a *_torch_ref function in the kernel module (the reference lives in _torch_rmsnorm_impl in qwen3_bf16_norm.py).
+Integration: Wrapped by qwen3_bf16_norm.py (with PyTorch fallback via can_run_kernel) and called in Qwen3RMSNorm.forward when VLLM_NEURON_QWEN3_BF16_RMSNORM=1 (off by default).
+2. qwen3_bf16_rmsnorm_residual.py (K3)
+Problem: Eliminates the [T, H] HBM write/read between residual + attn_out and post_attention_layernorm.
+Verification: Sound. Uses nisa.dma_compute(..., reduce_op=nl.add) during HBM->SBUF load, writes pre_norm_sum once to HBM, and reuses _rmsnorm_tile from qwen3_bf16_rmsnorm so numerics match K1. Note that enabling VLLM_NEURON_QWEN3_FUSE_POST_NORM_MLP instead fuses post_attention_layernorm into NF.mlp, which avoids writing/reading the normalized MLP input tensor altogether (though it leaves the residual add outside).
+Integration: Wrapped by qwen3_bf16_norm.py and called in Qwen3DecoderLayer.forward when VLLM_NEURON_QWEN3_BF16_RMSNORM_RESIDUAL=1 (off by default; overrides VLLM_NEURON_QWEN3_FUSE_POST_NORM_MLP).
+3. qwen3_bf16_tail.py (K2)
+Problem: Intended to fuse self.model.norm + self.lm_head at decode (T <= 128, LNC1) to delete the [T, H] HBM round-trip.
+Verification: Broken — does NOT solve the problem. Four critical defects in qwen3_bf16_tail.py:
+HBM operand passed directly to nc_matmul: lm_head_w (an HBM parameter) is sliced and passed straight to nisa.nc_matmul without nisa.dma_copy into SBUF. nc_matmul requires SBUF operands.
+Invalid nc_matmul orientation and tile dimensions: Passes stationary=lm_head_w[v_base:v_base+128, h_base:h_base+512] (128, 512) and moving=normed[0:T, h_base:h_base+512] (T, 512) to produce acc (128, T). In NKI, nc_matmul contracts over axis 0 (partition dim, max 128), not axis 1 (_TILE=512), and stationary free dim is max 128 (512 is illegal). BF16 contraction requires tiling H by 128 on axis 0 (unlike nc_matmul_mx, which packs 4 fp8 values per partition to get 512 elements).
+PSUM accumulation across h_i without accumulate=False on h_i == 0: Relies on compiler inference when looping v_i, risking stale PSUM values.
+Trailing HBM transpose in wrapper: qwen3_bf16_tail.py wrapper returns logits_vt[:v_shard, :].t().contiguous(), introducing a [V_pad, T] -> [T, V] HBM transpose. Also, if VLLM_NEURON_QWEN3_LM_HEAD_IN_OUT=1 is also set, model.py transposes lm_head_w back every step.
+Integration: Wired into model.py (skips self.norm on decode) and Qwen3ForCausalLM.forward behind VLLM_NEURON_QWEN3_BF16_TAIL (off by default). At LNC2 it falls back to _torch_tail_impl; at LNC1 it will fail compilation/execution.
+4. qwen3_32b_bf16_mlp_tkg.py
+Problem: Intended as an in-tree BF16 decode MLP kernel (silu(x @ gate^T) * (x @ up^T) @ down^T).
+Verification: Broken / Incomplete stub — does NOT solve the problem.
+No-op LNC2 cross-core reduce: Lines 130–133 contain # placeholder: cross-core add ... pass, silently dropping half of H at LNC2.
+HBM tensors in nc_matmul: gate_w, up_w, down_w are never dma_copy'd to SBUF.
+Broken BF16 nc_matmul axes & illegal >128 partition dims: Uses _TILE=512 on free axis instead of 128 on partition axis 0; gate_sb/up_sb/act are allocated as (i_size, t) (i_size=3200 > 128) in SBUF; down_psum is (h_per_shard, t) (2560/5120 > 128) in PSUM; down matmul passes (512, t) and (h_per_shard, 512) to nc_matmul.
+Indexing mismatch: Slices gate_w[i_base:i_base+128, ...] with i_base = i_i * 512, then copies (128, t) into gate_sb[i_i*512:(i_i+1)*512, :].
+Invalid ISA calls: Uses nisa.tensor_scalar(act, gate_sb, up_sb, op0=nisa.scalar_op.multiply) for a tensor-tensor multiply (should be nisa.tensor_tensor(..., op=nl.multiply)) and nisa.activation_op.silu (vs nl.silu).
+Returns SBUF tensor: Line 161–163 returns out in nl.sbuf with shape (t, h_per_shard) instead of copying to nl.shared_hbm (t, h_size).
+No fallback guard in wrapper: qwen3_intree_mlp_bf16.py omits can_run_kernel and any PyTorch fallback.
+Integration: Wired into Qwen3MLP.forward behind VLLM_NEURON_QWEN3_INTREE_MLP_BF16 (off by default).
+5. qwen3_32b_mxfp8_mlp_tkg.py
+Problem: Optimizes Qwen3-32B MXFP8 decode MLP over the generic nkilib TKG MLP (removes pre_shuffle_h HBM copy, prefetches weight rings & down chunks, supports TRN3 pack64 folded scales, shards LNC2 gate/up on output I to replace bf16 reduction with a smaller quantized sendrecv hidden under down matmuls, makes intermediate stationary in down-proj to remove transpose, and optionally fuses post_attention_layernorm or consumes pre-quantized SBUF inputs).
+Verification: Sound and complete. Has a matching torch reference in qwen3_32b_mxfp8_mlp_tkg_torch.py, proper partial-tile zeroing before quantize_mx, explicit accumulate=False guards on PSUM first-writes (_rmsnorm_full and down projection), and pairwise reduction tree matching H=5120.
+Integration: ON by default (VLLM_NEURON_QWEN3_INTREE_MLP=1) via qwen3_intree_mlp.py in Qwen3MLPMxfp8.forward for Qwen3-32B (H=5120, I=25600), TP 8/16/32, T <= 128 (fused RMSNorm skipped at T in (2, 4) due to NCC_ILSA901).
+6. Qwen3-32B SP MXFP8 Composers (qwen3_32b_sp/ & qwen3_32b_mxfp8_rmsnorm_quant_tkg.py)
+Files: qwen3_32b_sp_prologue.py, qwen3_32b_sp_norm_mlp.py, qwen3_32b_sp_norm_attn.py, qwen3_32b_qkv_tkg_projection_mxfp_preloaded.py, and qwen3_32b_mxfp8_rmsnorm_quant_tkg.py.
+Problem: Eliminates PyTorch reduce_scatter + residual add + RMSNorm + bf16 all_gather + HBM bounces at every attention/MLP boundary during LNC1 sequence-parallel MXFP8 decode by chaining all_to_all -> PE fp32 reduce-transpose -> residual add (with flat pre-shuffled HBM carrier mid-chain) -> RMSNorm -> quantize_mx -> packed SBUF all_gather (fp8x4 + E8M0 scale) while preloading QKV/MLP weights during the collectives.
+Verification: Sound within its gated envelope (lnc=1, T=64 global tokens, TP 8/16/32, max_query_len=1). Preloaded QKV shape assumptions (weights_qtz_sb (128, 1, n_tiles, i_size*4)) match _qkv_tkg_projection_mxfp_preloaded's single-block guard (NUM_WEIGHT_LOAD_BLOCKS == 1). Note that qwen3_32b_sp_norm_attn.py monkey-patches nkilib.experimental.transformer.attention_block_tkg.qkv at trace time (protected by try/finally + assert not armed).
+Integration: ON by default (VLLM_NEURON_QWEN3_SP_A2A=1) in Qwen3DecoderLayerMxfp8.forward and Qwen3AttentionMxfp8._run_decode_megakernel.
+7. Other Kernels in _kernels/ and functional/
+glm_5_3/rmsnorm_residual_prefill.py (+ torch ref): Solves prefill fused residual-add + RMSNorm (with SbufManager token-tile interleaving and hidden_actual support for padded H). Implementation is sound, but NOT integrated — functional/rmsnorm_residual_prefill.py (used by gpt_oss/model_mxfp4.py) imports the nkilib.experimental.subkernels copy instead.
+examples/silu_and_mul.py: Standalone SwiGLU example kernel + torch ref. Sound, not integrated with any model.
+Vendored kernels (functional/vendored_kernels/):
+gpt_oss_tail_chunked.py: Fuses GPT-OSS-120B decode RMSNorm + LM-head + chunked top-k + sampling across a (8, 16) all_to_all mesh; integrated via gpt_oss_tail.py into gpt_oss/model_mxfp4_perf.py (default ON).
+rotational_topk: On-device top-k kernel; integrated via topk.py into the on-device Sampler.
+In-repo functional NKI kernels (vllm_neuron/functional/): Small NKI utility, collective, and MoE glue kernels (argsort_unstable.py, merge_multimodal_embeddings.py, collectives/{all_gather_v,all_to_all_v,reduce_scatter_v}.py, and moe/{pack_tokens,permute_routed_tokens,topk_reduce,moe_block_tkg,build_*_metadata,hierarchical_all2all_*}.py) are all wired into their respective multimodal (qwen3_vl/qwen3_asr) and MoE (gpt_oss) model/functional paths.

@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "rules": [
+    {
+      "kind": "",
+      "match": "exact",
+      "pattern": "$ del _env_check.py _verify_syntax_all.py _check_verify_scripts.py",
+      "createdAt": "2026-12-03T07:56:08.135Z",
+      "source": "user",
+      "decision": "allow",
+      "scope": "session"
+    }
+  ]
+}
